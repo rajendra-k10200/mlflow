@@ -95,6 +95,31 @@ const sidebarsGenAI: SidebarsConfig = {
           id: 'cookbooks/production-observability',
           label: 'Production Observability',
         },
+        {
+          type: 'category',
+          label: 'Evaluating Databricks Genie Spaces',
+          link: {
+            type: 'doc',
+            id: 'cookbooks/databricks-genie/index',
+          },
+          items: [
+            {
+              type: 'doc',
+              id: 'cookbooks/databricks-genie/notebooks/tracing-pipeline',
+              label: 'Conversation Tracing Pipeline',
+            },
+            {
+              type: 'doc',
+              id: 'cookbooks/databricks-genie/notebooks/evaluation-judges',
+              label: 'Evaluation with LLM Judges',
+            },
+            {
+              type: 'doc',
+              id: 'cookbooks/databricks-genie/notebooks/space-analyzer',
+              label: 'Space Improvement Generator',
+            },
+          ],
+        },
       ],
     },
     {
