@@ -164,6 +164,7 @@ from mlflow.store.tracking.utils.sql_trace_metrics_utils import (
 from mlflow.tracing.analysis import TraceFilterCorrelationResult
 from mlflow.tracing.constant import (
     AssessmentMetadataKey,
+    CostKey,
     SpanAttributeKey,
     SpansLocation,
     TokenUsageKey,
@@ -4577,23 +4578,69 @@ class SqlAlchemyStore(SqlAlchemyGatewayStoreMixin, AbstractStore):
             aggregated_token_usage = {}
             aggregated_cost = {}
             session_id = None
+
+            # Mapping from span cost attribute keys to their corresponding cost breakdown keys
+            span_cost_key_mapping = {
+                SpanAttributeKey.TOOL_COST: CostKey.TOOL_COST,
+                SpanAttributeKey.EMBEDDING_COST: CostKey.EMBEDDING_COST,
+                SpanAttributeKey.RETRIEVAL_COST: CostKey.RETRIEVAL_COST,
+                SpanAttributeKey.SPAN_COST: CostKey.MISC_COST,
+            }
+
             for span in spans:
                 span_dict = translate_span_when_storing(span)
                 span_cost = None
+                span_cost_attr_key = None
                 if span_attributes := span_dict.get("attributes", {}):
                     if span_token_usage := span_attributes.get(SpanAttributeKey.CHAT_USAGE):
                         aggregated_token_usage = update_token_usage(
                             aggregated_token_usage, span_token_usage
                         )
-                    if span_cost := span_attributes.get(SpanAttributeKey.LLM_COST):
-                        aggregated_cost = update_cost(aggregated_cost, span_cost)
+                    # Check all cost attribute types in priority order
+                    for cost_attr_key in [
+                        SpanAttributeKey.LLM_COST,
+                        SpanAttributeKey.TOOL_COST,
+                        SpanAttributeKey.EMBEDDING_COST,
+                        SpanAttributeKey.RETRIEVAL_COST,
+                        SpanAttributeKey.SPAN_COST,
+                    ]:
+                        if cost_value := span_attributes.get(cost_attr_key):
+                            # Normalize cost value for non-LLM spans
+                            normalized_cost_value = cost_value
+                            if cost_attr_key in span_cost_key_mapping:
+                                # Parse the cost value to check if it needs normalization
+                                try:
+                                    parsed_cost = json.loads(cost_value)
+                                    if isinstance(parsed_cost, (int, float)):
+                                        # Float: create dict with total & span-type key
+                                        span_type_key = span_cost_key_mapping[cost_attr_key]
+                                        normalized_cost_value = json.dumps({
+                                            CostKey.TOTAL_COST: float(parsed_cost),
+                                            span_type_key: float(parsed_cost),
+                                        })
+                                    elif isinstance(parsed_cost, dict):
+                                        if CostKey.TOTAL_COST in parsed_cost:
+                                            # Dict: ensure span-type key is set
+                                            span_type_key = span_cost_key_mapping[cost_attr_key]
+                                            if span_type_key not in parsed_cost:
+                                                total = parsed_cost[CostKey.TOTAL_COST]
+                                                parsed_cost[span_type_key] = total
+                                                normalized_cost_value = json.dumps(parsed_cost)
+                                except (json.JSONDecodeError, TypeError):
+                                    pass  # Keep original value if parsing fails
+
+                            aggregated_cost = update_cost(aggregated_cost, normalized_cost_value)
+                            # Use first cost attribute found for span metrics
+                            if span_cost is None:
+                                span_cost = cost_value
+                                span_cost_attr_key = cost_attr_key
+                            # Only use one cost attribute per span
+                            break
                     # session id used by OTel semantic conventions: https://opentelemetry.io/docs/specs/semconv/registry/attributes/session/#session-id
                     if session_id is None and (
                         span_session_id := span_attributes.get("session.id")
                     ):
                         session_id = span_session_id
-                    # Get cost for span metrics
-                    span_cost = span_attributes.get(SpanAttributeKey.LLM_COST)
 
                 content_json = json.dumps(span_dict, cls=TraceJSONEncoder)
 
@@ -4622,6 +4669,22 @@ class SqlAlchemyStore(SqlAlchemyGatewayStoreMixin, AbstractStore):
 
                 if span_cost:
                     span_cost = json.loads(span_cost)
+                    # Normalize float to dict format
+                    if isinstance(span_cost, (int, float)):
+                        cost_value = float(span_cost)
+                        span_cost = {CostKey.TOTAL_COST: cost_value}
+                        # For non-LLM spans, also set the span-type-specific cost key
+                        if span_cost_attr_key in span_cost_key_mapping:
+                            span_type_key = span_cost_key_mapping[span_cost_attr_key]
+                            span_cost[span_type_key] = cost_value
+                    # For non-LLM spans with dict format, ensure span-type key is set
+                    elif isinstance(span_cost, dict):
+                        if span_cost_attr_key in span_cost_key_mapping:
+                            span_type_key = span_cost_key_mapping[span_cost_attr_key]
+                            if CostKey.TOTAL_COST in span_cost:
+                                if span_type_key not in span_cost:
+                                    # Set span-type-specific key from total_cost
+                                    span_cost[span_type_key] = span_cost[CostKey.TOTAL_COST]
                     for cost_key, cost_value in span_cost.items():
                         session.merge(
                             SqlSpanMetrics(
