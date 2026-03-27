@@ -6,7 +6,11 @@ from typing import Any
 from opentelemetry.context import Context
 from opentelemetry.sdk.trace import ReadableSpan as OTelReadableSpan
 from opentelemetry.sdk.trace import Span as OTelSpan
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
+from opentelemetry.sdk.trace.export import (
+    BatchSpanProcessor,
+    SimpleSpanProcessor,
+    SpanExporter,
+)
 
 from mlflow.entities.span import create_mlflow_span
 from mlflow.entities.trace_info import TraceInfo
@@ -51,15 +55,30 @@ class BaseMlflowSpanProcessor(OtelMetricsMixin, SimpleSpanProcessor):
         self,
         span_exporter: SpanExporter,
         export_metrics: bool,
+        use_batch_processor: bool = False,
     ):
-        super().__init__(span_exporter)
+        # When use_batch_processor is True, export spans in a background thread
+        # instead of inline during on_end. This prevents trace export from blocking
+        # request handling under concurrent load (e.g., in the gateway).
+        self._use_batch_processor = use_batch_processor
+        if use_batch_processor:
+            # Initialize BatchSpanProcessor (skip SimpleSpanProcessor.__init__)
+            self._batch_delegate = BatchSpanProcessor(
+                span_exporter,
+                schedule_delay_millis=500,
+                max_export_batch_size=128,
+            )
+            # SimpleSpanProcessor expects span_exporter attribute
+            SimpleSpanProcessor.__init__(self, span_exporter)
+        else:
+            super().__init__(span_exporter)
         self.span_exporter = span_exporter
         self._export_metrics = export_metrics
         self._env_metadata = resolve_env_metadata()
-        # Lock to prevent race conditions during concurrent span name deduplication
-        # This ensures that when multiple spans end simultaneously, their names are
-        # deduplicated atomically without interference
-        self._deduplication_lock = threading.RLock()
+        # Per-trace locks to prevent race conditions during concurrent span name
+        # deduplication within the same trace, without serializing independent traces.
+        self._trace_locks: dict[str, threading.RLock] = {}
+        self._trace_locks_lock = threading.Lock()
 
     def on_start(self, span: OTelSpan, parent_context: Context | None = None):
         """
@@ -104,17 +123,44 @@ class BaseMlflowSpanProcessor(OtelMetricsMixin, SimpleSpanProcessor):
 
         trace_id = get_otel_attribute(span, SpanAttributeKey.REQUEST_ID)
 
-        # Acquire lock before accessing and modifying trace data to prevent race conditions
-        # during concurrent span endings. This ensures span name deduplication happens
-        # atomically without interference from other threads
-        with self._deduplication_lock:
+        # Use a per-trace lock so concurrent spans from different traces don't contend.
+        with self._trace_locks_lock:
+            trace_lock = self._trace_locks.get(trace_id)
+            if trace_lock is None:
+                trace_lock = threading.RLock()
+                self._trace_locks[trace_id] = trace_lock
+
+        with trace_lock:
             with self._trace_manager.get_trace(trace_id) as trace:
                 if trace is not None:
                     if span._parent is None:
                         self._update_trace_info(trace, span)
                 else:
                     _logger.debug(f"Trace data with request ID {trace_id} not found.")
-        super().on_end(span)
+
+        # Export the span (outside the per-trace lock).
+        # In batch mode, this queues the span for background export instead of
+        # calling the exporter inline, so the request handler isn't blocked.
+        if self._use_batch_processor:
+            self._batch_delegate.on_end(span)
+        else:
+            super().on_end(span)
+
+        # Clean up the per-trace lock when the root span ends (trace is complete)
+        if span._parent is None and trace_id is not None:
+            with self._trace_locks_lock:
+                self._trace_locks.pop(trace_id, None)
+
+    def shutdown(self) -> None:
+        if self._use_batch_processor:
+            self._batch_delegate.shutdown()
+        else:
+            super().shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        if self._use_batch_processor:
+            return self._batch_delegate.force_flush(timeout_millis)
+        return super().force_flush(timeout_millis)
 
     def _get_basic_trace_metadata(self) -> dict[str, Any]:
         metadata = self._env_metadata.copy()
