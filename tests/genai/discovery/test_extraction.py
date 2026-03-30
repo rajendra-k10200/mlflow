@@ -6,6 +6,7 @@ import mlflow
 from mlflow.entities.assessment_source import AssessmentSource, AssessmentSourceType
 from mlflow.genai.discovery.entities import _ConversationAnalysis
 from mlflow.genai.discovery.extraction import (
+    _parse_assessment_value,
     collect_session_rationales,
     extract_assessment_rationale,
     extract_execution_path,
@@ -261,3 +262,25 @@ def test_collect_session_rationales_deduplicates(make_trace):
     result = collect_session_rationales([trace], rationale_map, "scorer_a")
 
     assert result.count("same text") == 1
+
+
+# ---- _parse_assessment_value ----
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_passed", "expected_cats"),
+    [
+        ({"passed": "true", "categories": "tool_error,ux"}, True, ["tool_error", "ux"]),
+        ({"passed": "false", "categories": "tool_error"}, False, ["tool_error"]),
+        ('{"passed": "false", "categories": "ux,tool_error"}', False, ["ux", "tool_error"]),
+        ('{"passed": "true", "categories": ""}', True, []),
+        (True, True, []),
+        (False, False, []),
+        ("some random text", True, []),
+        ("", False, []),
+    ],
+)
+def test_parse_assessment_value(value, expected_passed, expected_cats):
+    passed, cats = _parse_assessment_value(value)
+    assert passed is expected_passed
+    assert cats == expected_cats
