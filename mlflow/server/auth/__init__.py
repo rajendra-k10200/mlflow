@@ -173,7 +173,12 @@ from mlflow.protos.webhooks_pb2 import (
     WebhookService,
 )
 from mlflow.server import app
-from mlflow.server.auth.config import DEFAULT_AUTHORIZATION_FUNCTION, read_auth_config
+from mlflow.server.auth.config import (
+    DEFAULT_ADMIN_PASSWORD,
+    DEFAULT_ADMIN_USERNAME,
+    DEFAULT_AUTHORIZATION_FUNCTION,
+    read_auth_config,
+)
 from mlflow.server.auth.entities import User
 from mlflow.server.auth.logo import MLFLOW_LOGO
 from mlflow.server.auth.permissions import (
@@ -3238,7 +3243,30 @@ def create_app(app: Flask = app):
     csrf.init_app(app)
 
     store.init_db(auth_config.database_uri)
+
     create_admin_user(auth_config.admin_username, auth_config.admin_password)
+
+    if store.authenticate_user(DEFAULT_ADMIN_USERNAME, DEFAULT_ADMIN_PASSWORD):
+        _logger.warning(
+            "The default admin account '%s' still uses the default password. "
+            "Default credentials are publicly documented and should not be used in production. "
+            "To secure the account, either:\n"
+            "  1. Update the password via the %s endpoint, or\n"
+            "  2. Delete the default admin account via the %s endpoint.",
+            DEFAULT_ADMIN_USERNAME,
+            UPDATE_USER_PASSWORD,
+            DELETE_USER,
+        )
+    elif auth_config.admin_username != DEFAULT_ADMIN_USERNAME and store.has_user(
+        DEFAULT_ADMIN_USERNAME
+    ):
+        _logger.warning(
+            "The default admin account '%s' still exists in the database even though "
+            "a custom admin username has been configured. Consider deleting the default "
+            "admin account via the %s endpoint to prevent unauthorized access.",
+            DEFAULT_ADMIN_USERNAME,
+            DELETE_USER,
+        )
 
     _auth_initialized = True
 
