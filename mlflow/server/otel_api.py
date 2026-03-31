@@ -105,10 +105,11 @@ async def export_traces(
     # log_spans requires all spans in a batch to have the same trace_id
     spans_by_trace_id = defaultdict(list)
     for resource_span in parsed_request.resource_spans:
+        resource = resource_span.resource
         for scope_span in resource_span.scope_spans:
             for otel_proto_span in scope_span.spans:
                 try:
-                    mlflow_span = Span.from_otel_proto(otel_proto_span)
+                    mlflow_span = Span.from_otel_proto(otel_proto_span, resource=resource)
                     spans_by_trace_id[mlflow_span.trace_id].append(mlflow_span)
                 except Exception:
                     raise HTTPException(
