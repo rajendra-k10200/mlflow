@@ -1,0 +1,75 @@
+image:
+  repository: ghcr.io/mlflow/mlflow
+  # Defaults to chart appVersion when empty
+  tag: ""
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+# MLflow server CLI options.
+# Run `mlflow server --help` for the full list.
+server:
+  # value_options: key/value pairs rendered as --key=value.
+  # Key names match MLflow CLI flags (hyphens replaced with underscores).
+  # Empty-string values are omitted.
+  value_options:
+    host: "0.0.0.0"
+    port: 5000
+
+    # Number of gunicorn worker processes.
+    workers: 4
+
+  # flag_options: bare flags rendered as --flag (no value).
+  # Each item is a CLI flag name (hyphens or underscores both accepted).
+  # Example: [serve_artifacts, no_serve_artifacts]
+  flag_options: []
+
+
+# Run `mlflow db upgrade` in an init container before the server starts.
+# Disable only if the database schema is managed externally.
+migrate:
+  enabled: false
+
+service:
+  type: ClusterIP
+  port: 5000
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mlflow.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# Extra environment variables injected into both init and main containers.
+# Useful for database passwords, S3 credentials, etc.
+# env:
+#   - name: MLFLOW_DATABASE_PASSWORD
+#     valueFrom:
+#       secretKeyRef:
+#         name: mlflow-db-secret
+#         key: password
+env: []
+
+# Extra envFrom sources (ConfigMaps, Secrets).
+envFrom: []
+
+resources: {}
+  # limits:
+  #   cpu: 500m
+  #   memory: 512Mi
+  # requests:
+  #   cpu: 250m
+  #   memory: 256Mi
+
+podAnnotations: {}
+podLabels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,0 +1,36 @@
+{{- define "mlflow.fullname" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "mlflow.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ include "mlflow.selectorLabels" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "mlflow.selectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "mlflow.image" -}}
+{{- $tag := .Values.image.tag | default .Chart.AppVersion }}
+{{- printf "%s:%s" .Values.image.repository $tag }}
+{{- end }}
+
+{{/*
+Build mlflow server args from .Values.server.
+  value_options: map of key/value pairs rendered as --key=value (empty values skipped).
+  flag_options:  list of flag names rendered as --flag (underscores converted to hyphens).
+*/}}
+{{- define "mlflow.serverArgs" -}}
+- mlflow
+- server
+{{- range $key, $val := .Values.server.value_options }}
+{{- $flag := $key | replace "_" "-" }}
+- --{{ $flag }}={{ $val }}
+{{- end }}
+{{- range .Values.server.flag_options }}
+- --{{ . | replace "_" "-" }}
+{{- end }}
+{{- end }}
