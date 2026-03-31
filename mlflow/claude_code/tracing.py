@@ -39,6 +39,7 @@ MAX_PREVIEW_LENGTH = 1000
 
 MESSAGE_TYPE_USER = "user"
 MESSAGE_TYPE_ASSISTANT = "assistant"
+MESSAGE_TYPE_PROGRESS = "progress"
 CONTENT_TYPE_TEXT = "text"
 CONTENT_TYPE_TOOL_USE = "tool_use"
 CONTENT_TYPE_TOOL_RESULT = "tool_result"
@@ -46,6 +47,7 @@ MESSAGE_FIELD_CONTENT = "content"
 MESSAGE_FIELD_TYPE = "type"
 MESSAGE_FIELD_MESSAGE = "message"
 MESSAGE_FIELD_TIMESTAMP = "timestamp"
+MESSAGE_FIELD_DATA = "data"
 MESSAGE_FIELD_TOOL_USE_RESULT = "toolUseResult"
 MESSAGE_FIELD_COMMAND_NAME = "commandName"
 MESSAGE_TYPE_QUEUE_OPERATION = "queue-operation"
@@ -293,18 +295,23 @@ def _extract_content_and_tools(content: list[dict[str, Any]]) -> tuple[str, list
     return text_content, tool_uses
 
 
-def _find_tool_results(transcript: list[dict[str, Any]], start_idx: int) -> dict[str, Any]:
+def _find_tool_results(
+    transcript: list[dict[str, Any]], start_idx: int
+) -> dict[str, dict[str, Any]]:
     """Find tool results following the current assistant response.
 
-    Returns a mapping from tool_use_id to tool result content.
+    Returns a mapping from tool_use_id to a dict with:
+      - "content": the tool result content
+      - "agent_id": the sub-agent ID if this is a Task tool (from entry-level toolUseResult.agentId)
     """
-    tool_results = {}
+    tool_results: dict[str, dict[str, Any]] = {}
 
-    # Look for tool results in subsequent entries
     for i in range(start_idx + 1, len(transcript)):
         entry = transcript[i]
         if entry.get(MESSAGE_FIELD_TYPE) != MESSAGE_TYPE_USER:
             continue
+
+        agent_id = entry.get("toolUseResult", {}).get("agentId")
 
         msg = entry.get(MESSAGE_FIELD_MESSAGE, {})
         content = msg.get(MESSAGE_FIELD_CONTENT, [])
@@ -316,9 +323,11 @@ def _find_tool_results(transcript: list[dict[str, Any]], start_idx: int) -> dict
                     and part.get(MESSAGE_FIELD_TYPE) == CONTENT_TYPE_TOOL_RESULT
                 ):
                     tool_use_id = part.get("tool_use_id")
-                    result_content = part.get("content", "")
                     if tool_use_id:
-                        tool_results[tool_use_id] = result_content
+                        tool_results[tool_use_id] = {
+                            "content": part.get("content", ""),
+                            "agent_id": agent_id,
+                        }
 
         # Stop looking once we hit the next assistant response
         if entry.get(MESSAGE_FIELD_TYPE) == MESSAGE_TYPE_ASSISTANT:
@@ -407,10 +416,85 @@ def _set_token_usage_attribute(span, usage: dict[str, Any]) -> None:
     span.set_attribute(SpanAttributeKey.CHAT_USAGE, usage_dict)
 
 
+def _get_subagent_transcript_path(
+    transcript_path: str | None, agent_id: str
+) -> Path | None:
+    """Derive the sub-agent transcript file path from the main transcript path.
+
+    Claude Code stores sub-agent transcripts at:
+      {session_dir}/subagents/agent-{agentId}.jsonl
+
+    where {session_dir} is the main transcript path without the .jsonl extension.
+    For example:
+      Main: /path/to/b7a3d4b7-...jsonl
+      Sub:  /path/to/b7a3d4b7-.../subagents/agent-aafea96.jsonl
+    """
+    if not transcript_path or not agent_id:
+        return None
+
+    main_path = Path(transcript_path)
+    session_dir = main_path.with_suffix("")
+    subagent_path = session_dir / "subagents" / f"agent-{agent_id}.jsonl"
+
+    if subagent_path.exists():
+        return subagent_path
+    return None
+
+
+def _collect_subagent_groups(
+    transcript: list[dict[str, Any]], start_idx: int
+) -> dict[str, dict[str, Any]]:
+    """Group progress entries by sub-agent, extracting their inner messages.
+
+    Progress entries represent sub-agent (Task tool) executions. Each has:
+    - data.message: the inner message (same format as top-level user/assistant entries)
+    - data.agentId: identifies which sub-agent
+    - data.prompt: the prompt given to the sub-agent
+    - parentToolUseID: the tool_use id of the Task call that spawned it
+
+    Returns:
+        Dict mapping parentToolUseID to sub-agent info:
+        {parentToolUseID: {"prompt": str, "messages": [inner transcript entries]}}
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    for i in range(start_idx, len(transcript)):
+        entry = transcript[i]
+        if entry.get(MESSAGE_FIELD_TYPE) != MESSAGE_TYPE_PROGRESS:
+            continue
+
+        data = entry.get(MESSAGE_FIELD_DATA, {})
+        inner_msg = data.get(MESSAGE_FIELD_MESSAGE)
+        if not inner_msg or not isinstance(inner_msg, dict):
+            continue
+
+        parent_tool_id = entry.get("parentToolUseID", "")
+        if not parent_tool_id:
+            continue
+
+        if parent_tool_id not in groups:
+            groups[parent_tool_id] = {
+                "prompt": data.get("prompt", ""),
+                "messages": [],
+                "timestamp": entry.get(MESSAGE_FIELD_TIMESTAMP),
+            }
+
+        # inner_msg has the same structure as a top-level transcript entry:
+        # {"type": "user"|"assistant", "message": {...}, "timestamp": ...}
+        groups[parent_tool_id]["messages"].append(inner_msg)
+
+    return groups
+
+
 def _create_llm_and_tool_spans(
-    parent_span, transcript: list[dict[str, Any]], start_idx: int
+    parent_span,
+    transcript: list[dict[str, Any]],
+    start_idx: int,
+    transcript_path: str | None = None,
 ) -> None:
     """Create LLM and tool spans for assistant responses with proper timing."""
+    # Collect sub-agent groups from progress entries for nesting under Task tool spans
+    subagent_groups = _collect_subagent_groups(transcript, start_idx)
+
     for i in range(start_idx, len(transcript)):
         entry = transcript[i]
         if entry.get(MESSAGE_FIELD_TYPE) != MESSAGE_TYPE_ASSISTANT:
@@ -470,23 +554,144 @@ def _create_llm_and_tool_spans(
             for idx, tool_use in enumerate(tool_uses):
                 tool_start_ns = timestamp_ns + (idx * tool_duration_ns)
                 tool_use_id = tool_use.get("id", "")
-                tool_result = tool_results.get(tool_use_id, "No result found")
+                tool_result_info = tool_results.get(tool_use_id, {})
+                tool_result = tool_result_info.get("content", "No result found") if isinstance(
+                    tool_result_info, dict
+                ) else tool_result_info
+                tool_name = tool_use.get("name", "unknown")
 
                 tool_span = mlflow.start_span_no_context(
-                    name=f"tool_{tool_use.get('name', 'unknown')}",
+                    name=f"tool_{tool_name}",
                     parent_span=parent_span,
                     span_type=SpanType.TOOL,
                     start_time_ns=tool_start_ns,
                     inputs=tool_use.get("input", {}),
                     attributes={
-                        "tool_name": tool_use.get("name", "unknown"),
+                        "tool_name": tool_name,
                         "tool_id": tool_use_id,
                     },
                 )
 
+                # If this is a Task tool, try to read the sub-agent's separate transcript file
+                agent_id = tool_result_info.get("agent_id") if isinstance(
+                    tool_result_info, dict
+                ) else None
+                subagent_path = _get_subagent_transcript_path(transcript_path, agent_id)
+                tool_input = tool_use.get("input", {})
+
+                if subagent_path:
+                    _create_subagent_spans_from_file(
+                        tool_span, str(subagent_path), tool_start_ns, tool_duration_ns,
+                        tool_input,
+                    )
+                elif tool_use_id in subagent_groups:
+                    # Fallback: use progress entries from the main transcript
+                    group = subagent_groups[tool_use_id]
+                    _create_subagent_spans(
+                        tool_span, group, tool_start_ns, tool_duration_ns, tool_input,
+                    )
+
                 tool_span.set_outputs({"result": tool_result})
                 tool_span.end(end_time_ns=tool_start_ns + tool_duration_ns)
 
+
+def _create_subagent_spans(
+    parent_span,
+    group: dict[str, Any],
+    start_ns: int,
+    total_duration_ns: int,
+    tool_input: dict[str, Any] | None = None,
+) -> None:
+    """Create LLM and tool spans for a sub-agent's inner messages.
+
+    The sub-agent's messages are in the same format as top-level transcript entries,
+    so we can reuse the same span creation logic.
+    """
+    inner_messages = group["messages"]
+    if not inner_messages:
+        return
+
+    tool_input = tool_input or {}
+    agent_span = _create_agent_wrapper_span(
+        parent_span, tool_input, start_ns, total_duration_ns,
+    )
+
+    mini_transcript = inner_messages
+
+    # Find the first assistant message index in the mini-transcript
+    first_assistant_idx = 0
+    for idx, msg in enumerate(mini_transcript):
+        if msg.get(MESSAGE_FIELD_TYPE) == MESSAGE_TYPE_ASSISTANT:
+            first_assistant_idx = idx
+            break
+
+    _create_llm_and_tool_spans(agent_span, mini_transcript, first_assistant_idx)
+    agent_span.end(end_time_ns=start_ns + total_duration_ns)
+
+
+def _create_agent_wrapper_span(
+    parent_span,
+    tool_input: dict[str, Any],
+    start_ns: int,
+    total_duration_ns: int,
+):
+    """Create an AGENT span that wraps a sub-agent's execution."""
+    subagent_type = tool_input.get("subagent_type", "")
+    description = tool_input.get("description", "")
+    prompt = tool_input.get("prompt", "")
+    agent_name = f"subagent_{subagent_type}" if subagent_type else "subagent"
+
+    return mlflow.start_span_no_context(
+        name=agent_name,
+        parent_span=parent_span,
+        span_type=SpanType.AGENT,
+        start_time_ns=start_ns,
+        inputs={"prompt": prompt, "description": description},
+        attributes={"subagent_type": subagent_type},
+    )
+
+
+def _create_subagent_spans_from_file(
+    parent_span,
+    subagent_transcript_path: str,
+    start_ns: int,
+    total_duration_ns: int,
+    tool_input: dict[str, Any] | None = None,
+) -> None:
+    """Create LLM and tool spans for a sub-agent by reading its separate transcript file.
+
+    Claude Code stores sub-agent transcripts as separate JSONL files. This function
+    reads the file and creates nested spans under the parent tool_Task span.
+    """
+    try:
+        subagent_transcript = read_transcript(subagent_transcript_path)
+        if not subagent_transcript:
+            return
+
+        tool_input = tool_input or {}
+        agent_span = _create_agent_wrapper_span(
+            parent_span, tool_input, start_ns, total_duration_ns,
+        )
+
+        # Find the first assistant message to start creating spans
+        first_assistant_idx = 0
+        for idx, entry in enumerate(subagent_transcript):
+            if entry.get(MESSAGE_FIELD_TYPE) == MESSAGE_TYPE_ASSISTANT:
+                first_assistant_idx = idx
+                break
+
+        _create_llm_and_tool_spans(
+            agent_span,
+            subagent_transcript,
+            first_assistant_idx,
+            transcript_path=subagent_transcript_path,
+        )
+        agent_span.end(end_time_ns=start_ns + total_duration_ns)
+    except Exception as e:
+        get_logger().warning(
+            "Failed to process sub-agent transcript %s: %s", subagent_transcript_path, e
+        )
+       
 
 def _finalize_trace(
     parent_span,
@@ -630,7 +835,7 @@ def process_transcript(
         )
 
         # Create spans for all assistant responses and tool uses
-        _create_llm_and_tool_spans(parent_span, transcript, last_user_idx + 1)
+        _create_llm_and_tool_spans(parent_span, transcript, last_user_idx + 1, transcript_path)
 
         # Update trace with preview content and end timing
         final_response = find_final_assistant_response(transcript, last_user_idx + 1)
