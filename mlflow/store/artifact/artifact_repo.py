@@ -9,9 +9,13 @@ from abc import ABC, ABCMeta, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 from mlflow.entities.file_info import FileInfo
+
+if TYPE_CHECKING:
+    from mlflow.entities.span import Span
+
 from mlflow.entities.multipart_upload import (
     CreateMultipartUploadResponse,
     MultipartUploadPart,
@@ -374,17 +378,33 @@ class ArtifactRepository:
         num_cpus = os.cpu_count() or _NUM_DEFAULT_CPUS
         return min(num_cpus * _NUM_MAX_THREADS_PER_CPU, _NUM_MAX_THREADS)
 
-    def download_trace_data(self) -> dict[str, Any]:
+    def download_trace_data(self, spans_location=None):
         """
         Download the trace data.
 
+        When *spans_location* is ``SpansLocation.ARCHIVE_REPO`` the method
+        reads the OTLP protobuf archive (``artifacts/traces.pb``) and returns
+        a list of :class:`~mlflow.entities.span.Span` objects.  Otherwise it
+        falls back to the legacy JSON trace-data file and returns a dict.
+
+        Args:
+            spans_location: Optional :class:`~mlflow.tracing.constant.SpansLocation`.
+                Pass ``SpansLocation.ARCHIVE_REPO`` to read from the protobuf
+                archive. ``None`` (default) reads the JSON trace data.
+
         Returns:
-            The trace data as a dictionary.
+            ``list[Span]`` when *spans_location* is ``ARCHIVE_REPO``,
+            ``dict[str, Any]`` otherwise.
 
         Raises:
-            - `MlflowTraceDataNotFound`: The trace data is not found.
-            - `MlflowTraceDataCorrupted`: The trace data is corrupted.
+            - ``MlflowTraceDataNotFound``: The trace data is not found.
+            - ``MlflowTraceDataCorrupted``: The trace data is corrupted.
         """
+        from mlflow.tracing.constant import SpansLocation
+
+        if spans_location == SpansLocation.ARCHIVE_REPO:
+            return self._download_trace_data_pb()
+
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_file = Path(temp_dir, TRACE_DATA_FILE_NAME)
             try:
@@ -395,6 +415,23 @@ class ArtifactRepository:
                 raise MlflowTraceDataNotFound(artifact_path=TRACE_DATA_FILE_NAME) from e
             return try_read_trace_data(temp_file)
 
+    def _download_trace_data_pb(self) -> list["Span"]:
+        from mlflow.tracing.otel.otel_archival import (
+            TRACE_ARCHIVAL_ARTIFACT_PATH,
+            TRACE_ARCHIVAL_FILENAME,
+            traces_data_pb_to_spans,
+        )
+
+        trace_pb_path = f"{TRACE_ARCHIVAL_ARTIFACT_PATH}/{TRACE_ARCHIVAL_FILENAME}"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_file = Path(temp_dir, TRACE_ARCHIVAL_FILENAME)
+            try:
+                self._download_file(trace_pb_path, temp_file)
+            except Exception as e:
+                _logger.debug("Failed to download traces.pb from artifact repository: %s", e)
+                raise MlflowTraceDataNotFound(artifact_path=trace_pb_path) from e
+            return _try_read_trace_data_pb(temp_file, traces_data_pb_to_spans)
+
     def download_trace_attachment(self, path: str) -> bytes:
         _validate_attachment_path(path)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -402,15 +439,41 @@ class ArtifactRepository:
             self._download_file(posixpath.join("attachments", path), temp_file)
             return temp_file.read_bytes()
 
-    def upload_trace_data(self, trace_data: str) -> None:
+    def upload_trace_data(self, trace_data=None, *, spans=None, spans_location=None) -> None:
         """
-        Upload the trace data.
+        Upload trace data.
+
+        For the default JSON path, pass *trace_data* (a JSON string).
+        For the protobuf archive path, pass *spans* with
+        ``spans_location=SpansLocation.ARCHIVE_REPO``.
 
         Args:
-            trace_data: The json-serialized trace data to upload.
+            trace_data: The json-serialized trace data to upload (default path).
+            spans: List of MLflow Span entities to archive as OTLP protobuf.
+            spans_location: Optional :class:`~mlflow.tracing.constant.SpansLocation`.
+                Pass ``SpansLocation.ARCHIVE_REPO`` to write the protobuf archive.
         """
+        from mlflow.tracing.constant import SpansLocation
+
+        if spans_location == SpansLocation.ARCHIVE_REPO:
+            self._upload_trace_data_pb(spans)
+            return
+
         with write_local_temp_trace_data_file(trace_data) as temp_file:
             self.log_artifact(temp_file)
+
+    def _upload_trace_data_pb(self, spans: list["Span"]) -> None:
+        from mlflow.tracing.otel.otel_archival import (
+            TRACE_ARCHIVAL_ARTIFACT_PATH,
+            TRACE_ARCHIVAL_FILENAME,
+            spans_to_traces_data_pb,
+        )
+
+        data = spans_to_traces_data_pb(spans)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_file = Path(temp_dir) / TRACE_ARCHIVAL_FILENAME
+            temp_file.write_bytes(data)
+            self.log_artifact(str(temp_file), artifact_path=TRACE_ARCHIVAL_ARTIFACT_PATH)
 
     def upload_attachment(self, attachment_id: str, content_bytes: bytes) -> None:
         _validate_attachment_path(attachment_id)
@@ -438,6 +501,19 @@ def try_read_trace_data(trace_data_path):
     try:
         return json.loads(data)
     except json.decoder.JSONDecodeError as e:
+        raise MlflowTraceDataCorrupted(artifact_path=trace_data_path) from e
+
+
+def _try_read_trace_data_pb(trace_data_path, deserialize_fn):
+    """Read trace protobuf from a local file and return a list of Span entities."""
+    if not os.path.exists(trace_data_path):
+        raise MlflowTraceDataNotFound(artifact_path=trace_data_path)
+    data = Path(trace_data_path).read_bytes()
+    if not data:
+        raise MlflowTraceDataCorrupted(artifact_path=trace_data_path)
+    try:
+        return deserialize_fn(data)
+    except Exception as e:
         raise MlflowTraceDataCorrupted(artifact_path=trace_data_path) from e
 
 
