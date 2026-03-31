@@ -1,9 +1,32 @@
-from typing import Any, Literal, get_args, get_origin
+import types
+from typing import Any, Literal, Union, get_args, get_origin
 
 from mlflow.genai.judges.base import Judge
 from mlflow.genai.judges.instructions_judge import InstructionsJudge
+from mlflow.genai.judges.utils.prompt_utils import format_type
 from mlflow.telemetry.events import MakeJudgeEvent
 from mlflow.telemetry.track import record_usage_event
+
+
+def _is_optional_pb_value_type(t: Any, pb_value_types: tuple[type, ...]) -> bool:
+    """Return True if t is Optional[T] or T | None where T is a single primitive PbValueType
+    (e.g., int, float, str, or bool).
+
+    Works for both ``typing.Optional[T]`` and the Python 3.10+ ``T | None`` syntax because
+    ``get_args`` returns ``(T, NoneType)`` for both forms.
+    """
+    origin = get_origin(t)
+    if origin is not Union and origin is not types.UnionType:
+        return False
+    args = get_args(t)
+    if not args:
+        return False
+    non_none_args = [a for a in args if a is not type(None)]
+    return (
+        len(non_none_args) == 1
+        and len(non_none_args) < len(args)
+        and non_none_args[0] in pb_value_types
+    )
 
 
 def _validate_feedback_value_type(feedback_value_type: Any) -> None:
@@ -13,8 +36,11 @@ def _validate_feedback_value_type(feedback_value_type: Any) -> None:
     Supported types match FeedbackValueType:
     - PbValueType: int, float, str, bool
     - Literal types with PbValueType values
-    - dict[str, PbValueType]
-    - list[PbValueType]
+    - dict[str, T]
+    - dict[str, T | None]
+    - list[T]
+    - list[T | None]
+    where T is one of PbValueType (int, float, str, or bool).
     """
 
     from mlflow.entities.assessment import PbValueType
@@ -50,15 +76,17 @@ def _validate_feedback_value_type(feedback_value_type: Any) -> None:
                 from mlflow.exceptions import MlflowException
 
                 raise MlflowException.invalid_parameter_value(
-                    f"dict key type must be str, got {key_type}"
+                    f"dict key type must be str, got {format_type(key_type)}"
                 )
-            # Value must be a PbValueType
-            if value_type not in pb_value_types:
+            # Value must be a PbValueType or Optional[PbValueType]
+            if value_type not in pb_value_types and not _is_optional_pb_value_type(
+                value_type, pb_value_types
+            ):
                 from mlflow.exceptions import MlflowException
 
                 raise MlflowException.invalid_parameter_value(
-                    "The `feedback_value_type` argument does not support a dict type"
-                    f"with non-primitive values, but got {value_type.__name__}"
+                    "The `feedback_value_type` argument does not support a dict type "
+                    f"with non-primitive values, but got {format_type(value_type)}"
                 )
             return
 
@@ -67,13 +95,15 @@ def _validate_feedback_value_type(feedback_value_type: Any) -> None:
         args = get_args(feedback_value_type)
         if len(args) == 1:
             element_type = args[0]
-            # Element must be a PbValueType
-            if element_type not in pb_value_types:
+            # Element must be a PbValueType or Optional[PbValueType]
+            if element_type not in pb_value_types and not _is_optional_pb_value_type(
+                element_type, pb_value_types
+            ):
                 from mlflow.exceptions import MlflowException
 
                 raise MlflowException.invalid_parameter_value(
-                    "The `feedback_value_type` argument does not support a list type"
-                    f"with non-primitive values, but got {element_type.__name__}"
+                    "The `feedback_value_type` argument does not support a list type "
+                    f"with non-primitive values, but got {format_type(element_type)}"
                 )
             return
 
@@ -130,9 +160,18 @@ def make_judge(
                         - str: Text responses
                         - bool: Yes/no evaluations
                         - Literal[values]: Enum-like choices (e.g., Literal["good", "bad"])
-                        - dict[str, int | float | str | bool]: Dictionary with string keys and
-                          int, float, str, or bool values.
-                        - list[int | float | str | bool]: List of int, float, str, or bool values
+                        - dict[str, T]: Dictionary with string keys and values of a single
+                          primitive type T, where T is one of int, float, str, or bool (e.g.,
+                          ``dict[str, float]`` for float scores).
+                        - dict[str, T | None] / dict[str, Optional[T]]: Dictionary with string
+                          keys and nullable values of a single primitive type T (e.g.,
+                          ``dict[str, float | None]`` or ``dict[str, Optional[float]]`` for
+                          nullable float scores).
+                        - list[T]: List of values of a single primitive type T, where T is one
+                          of int, float, str, or bool (e.g., ``list[int]`` or ``list[bool]``).
+                        - list[T | None] / list[Optional[T]]: List of nullable values of a
+                          single primitive type T (e.g., ``list[float | None]`` or
+                          ``list[Optional[float]]``).
 
                         Note: Pydantic BaseModel types are not supported.
         inference_params: Optional dictionary of inference parameters to pass to the model

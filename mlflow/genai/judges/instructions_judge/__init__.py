@@ -732,11 +732,17 @@ class InstructionsJudge(Judge):
         """
         Serialize a feedback_value_type to JSON Schema format.
 
-        Supports all FeedbackValueType types:
+        Supports the following FeedbackValueType variants:
         - PbValueType: float, int, str, bool
         - Literal types (as enum)
-        - dict[str, PbValueType] (as object with additionalProperties)
-        - list[PbValueType] (as array with items)
+        - dict[str, T] and dict[str, T | None]: object with additionalProperties,
+          where T must be a single primitive PbValueType (int, float, str, or bool)
+        - list[T] and list[T | None]: array with items,
+          where T must be a single primitive PbValueType (int, float, str, or bool)
+
+        Note: only a single primitive inner type (optionally nullable) is supported for
+        dict values and list elements. Nested containers and arbitrary unions are not
+        supported.
 
         Returns a JSON Schema representation of the type.
         """
@@ -747,6 +753,57 @@ class InstructionsJudge(Judge):
         return model.model_json_schema()["properties"]["result"]
 
     @staticmethod
+    def _resolve_primitive_schema_type(
+        schema: dict[str, Any],
+        type_map: dict[str, type],
+        context: str,
+    ) -> tuple[type, bool]:
+        """Return (python_type, is_optional) from a JSON Schema primitive schema.
+
+        Handles plain ``{"type": "..."}`` schemas and ``anyOf``-with-null schemas
+        produced by Pydantic for ``Optional[T]`` / ``T | None`` types.
+        """
+        if not isinstance(schema, dict):
+            raise MlflowException.invalid_parameter_value(
+                f"Expected a dict for {context} schema, got {type(schema).__name__}: {schema}"
+            )
+
+        if "type" in schema:
+            if not isinstance(schema["type"], str):
+                raise MlflowException.invalid_parameter_value(
+                    f"Expected a string for {context} 'type', "
+                    f"got {type(schema['type']).__name__}: {schema['type']}"
+                )
+            t = type_map.get(schema["type"])
+            if t is None:
+                raise MlflowException.invalid_parameter_value(
+                    f"Unsupported {context} type: {schema['type']}"
+                )
+            return t, False
+
+        if "anyOf" in schema:
+            if not isinstance(schema["anyOf"], list):
+                raise MlflowException.invalid_parameter_value(
+                    f"Expected a list for {context} 'anyOf', "
+                    f"got {type(schema['anyOf']).__name__}: {schema['anyOf']}"
+                )
+            non_null = [
+                s for s in schema["anyOf"] if isinstance(s, dict) and s.get("type") != "null"
+            ]
+            if len(non_null) == 1 and isinstance(non_null[0], dict) and "type" in non_null[0]:
+                t = type_map.get(non_null[0]["type"])
+                if t is not None:
+                    return t, True
+            raise MlflowException.invalid_parameter_value(
+                f"Unsupported {context} schema: {schema}. "
+                f"Optional schemas must use exactly one non-null primitive type."
+            )
+
+        raise MlflowException.invalid_parameter_value(
+            f"{context} schema missing 'type' field: {schema}"
+        )
+
+    @staticmethod
     def _deserialize_feedback_value_type(serialized: dict[str, Any]) -> type:
         """
         Deserialize a feedback_value_type from JSON Schema format.
@@ -755,7 +812,9 @@ class InstructionsJudge(Judge):
         - PbValueType: str, int, float, bool
         - Literal types (from enum)
         - dict[str, PbValueType] (from object with additionalProperties)
+        - dict[str, Optional[PbValueType]] (anyOf-with-null additionalProperties)
         - list[PbValueType] (from array with items)
+        - list[Optional[PbValueType]] (anyOf-with-null items)
         """
         if not isinstance(serialized, dict) or "type" not in serialized:
             raise MlflowException.invalid_parameter_value(
@@ -791,16 +850,11 @@ class InstructionsJudge(Judge):
                 raise MlflowException.invalid_parameter_value(
                     f"Object type missing 'additionalProperties' field: {serialized}"
                 )
-            value_schema = serialized["additionalProperties"]
-            if "type" not in value_schema:
-                raise MlflowException.invalid_parameter_value(
-                    f"additionalProperties missing 'type' field: {serialized}"
-                )
-            value_type = type_map.get(value_schema["type"])
-            if value_type is None:
-                raise MlflowException.invalid_parameter_value(
-                    f"Unsupported value type in object: {value_schema['type']}"
-                )
+            value_type, is_optional = InstructionsJudge._resolve_primitive_schema_type(
+                serialized["additionalProperties"], type_map, "additionalProperties value"
+            )
+            if is_optional:
+                return dict[str, value_type | None]
             return dict[str, value_type]
 
         # Handle array (list) type
@@ -809,16 +863,11 @@ class InstructionsJudge(Judge):
                 raise MlflowException.invalid_parameter_value(
                     f"Array type missing 'items' field: {serialized}"
                 )
-            items_schema = serialized["items"]
-            if "type" not in items_schema:
-                raise MlflowException.invalid_parameter_value(
-                    f"items missing 'type' field: {serialized}"
-                )
-            element_type = type_map.get(items_schema["type"])
-            if element_type is None:
-                raise MlflowException.invalid_parameter_value(
-                    f"Unsupported element type in array: {items_schema['type']}"
-                )
+            element_type, is_optional = InstructionsJudge._resolve_primitive_schema_type(
+                serialized["items"], type_map, "array element"
+            )
+            if is_optional:
+                return list[element_type | None]
             return list[element_type]
 
         # Unsupported type
